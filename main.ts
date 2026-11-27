@@ -1218,7 +1218,7 @@ function deflateBest(data, rowLen = 0) {
     // Dense data (a large screen stream) is where the finder and parse get
     // expensive; cap their work there so a heavy unseen set stays well
     // inside the sandbox wall. The flag is a function of the data alone.
-    const dense = false; // enabled in the next commit
+    const dense = best.length > 200000;
     const own = deflateOwn(data, rowLen, false, dense);
     if (own.length < best.length) best = own;
   }
