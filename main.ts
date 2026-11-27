@@ -384,7 +384,7 @@ function distSym(d) {
 }
 
 /** Longest match (length capped at 258, distance at 32768) at every position. */
-function findMatches(data, maxChain) {
+function findMatches(data, maxChain, triesBudget) {
   const n = data.length;
   const matchLen = new Uint16Array(n);
   const matchDist = new Uint32Array(n);
@@ -392,19 +392,29 @@ function findMatches(data, maxChain) {
   const head = new Int32Array(1 << HASH_BITS).fill(-1);
   const prev = new Int32Array(n).fill(-1);
   const hashAt = (i) => (((data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2]) * 2654435761 >>> (32 - HASH_BITS)) & ((1 << HASH_BITS) - 1);
+  let budget = triesBudget;
   for (let i = 0; i + 2 < n; i++) {
     const maxLen = Math.min(258, n - i);
     let best = 0;
     let bestDist = 0;
     // Walk the hash chain from its head: candidates come nearest-first, so the
     // first one reaching a given length is also the cheapest in distance bits,
-    // and a maximal match (common in flat runs) ends the walk at once.
+    // and a maximal match (common in flat runs) ends the walk at once. A global
+    // budget of candidate visits bounds the whole search on unruly data: once
+    // it is spent, each position still gets its head candidate (which is the
+    // maximal match in flat runs), just no deeper walk.
     const h = hashAt(i);
     let cand = head[h];
-    let tries = maxChain;
+    let tries = budget > 0 ? maxChain : 1;
+    let tried = 0;
     while (cand >= 0 && tries > 0) {
       if (i - cand > 32768) break;
       tries--;
+      tried++;
+      budget--;
+      // A walk that stays fruitless is abandoned: counts only, never the clock.
+      if (tried === 32 && best < 4) break;
+      if (tried === 96 && best < 8) break;
       if (data[cand + best] === data[i + best]) {
         let l = 0;
         while (l < maxLen && data[cand + l] === data[i + l]) l++;
@@ -781,7 +791,7 @@ function deflateOwn(data) {
   const n = data.length;
   const maxChain = n > 3000000 ? 256 : n > 1500000 ? 384 : 512;
   const passes = n > 3000000 ? 2 : 3;
-  const { matchLen, matchDist } = findMatches(data, maxChain);
+  const { matchLen, matchDist } = findMatches(data, maxChain, 400 * n + 1000000);
   let stats = lazyTokens(data, matchLen, matchDist);
   let tokens = null;
   for (let p = 0; p < passes; p++) {
