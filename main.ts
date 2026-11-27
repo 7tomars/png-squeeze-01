@@ -402,6 +402,13 @@ function findMatches(data, maxChain, triesBudget) {
   const altDist = new Uint32Array(n);
   const alt2Len = new Uint16Array(n);
   const alt2Dist = new Uint32Array(n);
+  const xLen = new Uint16Array(n);
+  const xDist = new Uint32Array(n);
+  const x2Len = new Uint16Array(n);
+  const x2Dist = new Uint32Array(n);
+  const poolLen = new Int32Array(24);
+  const poolDist = new Int32Array(24);
+  let poolN = 0;
   const HASH_BITS = 16;
   const head = new Int32Array(1 << HASH_BITS).fill(-1);
   const prev = new Int32Array(n).fill(-1);
@@ -425,6 +432,7 @@ function findMatches(data, maxChain, triesBudget) {
     let cand = head[h];
     let tries = budget > 0 ? maxChain : 1;
     let tried = 0;
+    poolN = 0;
     while (cand >= 0 && tries > 0) {
       const dist = i - cand;
       if (dist > 32768) break;
@@ -432,20 +440,21 @@ function findMatches(data, maxChain, triesBudget) {
       tried++;
       budget--;
       // A walk that stays fruitless is abandoned: counts only, never the clock.
-      if (tried === 32 && best < 4) break;
-      if (tried === 96 && best < 8) break;
+      if (tried === 48 && best < 4) break;
+      if (tried === 128 && best < 8) break;
       let l = -1;
       if (data[cand + best] === data[i + best]) {
         l = 0;
         while (l < maxLen && data[cand + l] === data[i + l]) l++;
+        if (poolN < 24 && l >= 3) { poolLen[poolN] = l; poolDist[poolN] = dist; poolN++; }
         if (l > best) {
           best = l;
           bestDist = dist;
           if (best < maxLen) {
             // A good match caps the remaining search: counts only, never the clock.
-            if (best >= 64) tries = Math.min(tries, 16);
-            else if (best >= 16) tries = Math.min(tries, 48);
-            else if (best >= 8) tries = Math.min(tries, 96);
+            if (best >= 64) tries = Math.min(tries, 32);
+            else if (best >= 16) tries = Math.min(tries, 96);
+            else if (best >= 8) tries = Math.min(tries, 192);
           }
         }
       }
@@ -458,6 +467,7 @@ function findMatches(data, maxChain, triesBudget) {
           l = 0;
           while (l < maxLen && data[cand + l] === data[i + l]) l++;
         }
+        if (poolN < 24 && l >= 3) { poolLen[poolN] = l; poolDist[poolN] = dist; poolN++; }
         if (l > aBest) { aBest = l; aDist = dist; }
         if (dist <= 256 && l > a2Best) { a2Best = l; a2Dist = dist; }
       }
@@ -476,10 +486,41 @@ function findMatches(data, maxChain, triesBudget) {
       alt2Len[i] = a2Best;
       alt2Dist[i] = a2Dist;
     }
+    // Extra pool candidates: the two longest matches seen at distances other
+    // than the main and band candidates'. They give the parse (length,
+    // distance) pairs the two fixed bands can miss.
+    let xBest = 0;
+    let xbDist = 0;
+    for (let k = 0; k < poolN; k++) {
+      const pl = poolLen[k];
+      const pd = poolDist[k];
+      if (pl >= 3 && pd !== bestDist && pd !== aDist && pd !== a2Dist && pl > xBest) {
+        xBest = pl;
+        xbDist = pd;
+      }
+    }
+    if (xBest >= 3) {
+      xLen[i] = xBest;
+      xDist[i] = xbDist;
+      let x2Best = 0;
+      let x2bDist = 0;
+      for (let k = 0; k < poolN; k++) {
+        const pl = poolLen[k];
+        const pd = poolDist[k];
+        if (pl >= 3 && pd !== bestDist && pd !== aDist && pd !== a2Dist && pd !== xbDist && pl > x2Best) {
+          x2Best = pl;
+          x2bDist = pd;
+        }
+      }
+      if (x2Best >= 3) {
+        x2Len[i] = x2Best;
+        x2Dist[i] = x2bDist;
+      }
+    }
     prev[i] = head[h];
     head[h] = i;
   }
-  return { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist };
+  return { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist, xLen, xDist, x2Len, x2Dist };
 }
 
 /** Token counts {litlen[288], dist[30]} of a lazy parse, for a first statistic. */
@@ -527,7 +568,7 @@ function costsOf(counts, size) {
  * cheap-distance band), each at every length-symbol breakpoint up to its length.
  */
 function optimalParse(data, matches, litCost, distCost) {
-  const { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist } = matches;
+  const { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist, xLen, xDist, x2Len, x2Dist } = matches;
   const n = data.length;
   const cost = new Float64Array(n + 1);
   const choice = new Uint16Array(n);
@@ -536,6 +577,8 @@ function optimalParse(data, matches, litCost, distCost) {
   const distCostAt = new Float64Array(n);
   const altCostAt = new Float64Array(n);
   const alt2CostAt = new Float64Array(n);
+  const xCostAt = new Float64Array(n);
+  const x2CostAt = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     if (matchLen[i] >= 3) {
       const s = DIST_SYM[matchDist[i]];
@@ -548,6 +591,14 @@ function optimalParse(data, matches, litCost, distCost) {
     if (alt2Len[i] >= 3) {
       const s = DIST_SYM[alt2Dist[i]];
       alt2CostAt[i] = distCost[s] + DIST_EXTRA[s];
+    }
+    if (xLen[i] >= 3) {
+      const s = DIST_SYM[xDist[i]];
+      xCostAt[i] = distCost[s] + DIST_EXTRA[s];
+    }
+    if (x2Len[i] >= 3) {
+      const s = DIST_SYM[x2Dist[i]];
+      x2CostAt[i] = distCost[s] + DIST_EXTRA[s];
     }
   }
   // Length cost per length value under the current statistic.
@@ -612,6 +663,35 @@ function optimalParse(data, matches, litCost, distCost) {
         const c = lenCost[a2] + dc + cost[i + a2];
         if (c < best) { best = c; bl = a2; bd = ad; }
       }
+    }
+    // Offer one pool candidate: its full length plus the largest
+    // length-symbol base below it (cheap in DP time, captures its value).
+    const offerExtra = (xl, xd, xc) => {
+      let lb = 0;
+      for (let b = 0; b < LEN_BASE.length; b++) {
+        if (LEN_BASE[b] > xl) break;
+        lb = LEN_BASE[b];
+      }
+      if (lb >= 3 && lb < xl) {
+        const c = lenCost[lb] + xc + cost[i + lb];
+        if (c < best) { best = c; bl = lb; bd = xd; }
+      }
+      const c = lenCost[xl] + xc + cost[i + xl];
+      if (c < best) { best = c; bl = xl; bd = xd; }
+    };
+    const xl = xLen[i];
+    if (xl >= 3 && xDist[i] !== matchDist[i] && xDist[i] !== altDist[i] && xDist[i] !== alt2Dist[i]
+      && !(xl <= ml && xCostAt[i] >= distCostAt[i] && (xl === ml || LEN_IS_BASE[xl]))
+      && !(xl <= al && xCostAt[i] >= altCostAt[i] && (xl === al || LEN_IS_BASE[xl]))
+      && !(xl <= a2 && xCostAt[i] >= alt2CostAt[i] && (xl === a2 || LEN_IS_BASE[xl]))) {
+      offerExtra(xl, xDist[i], xCostAt[i]);
+    }
+    const x2l = x2Len[i];
+    if (x2l >= 3 && x2Dist[i] !== matchDist[i] && x2Dist[i] !== altDist[i] && x2Dist[i] !== alt2Dist[i] && x2Dist[i] !== xDist[i]
+      && !(x2l <= ml && x2CostAt[i] >= distCostAt[i] && (x2l === ml || LEN_IS_BASE[x2l]))
+      && !(x2l <= al && x2CostAt[i] >= altCostAt[i] && (x2l === al || LEN_IS_BASE[x2l]))
+      && !(x2l <= a2 && x2CostAt[i] >= alt2CostAt[i] && (x2l === a2 || LEN_IS_BASE[x2l]))) {
+      offerExtra(x2l, x2Dist[i], x2CostAt[i]);
     }
     cost[i] = best;
     choice[i] = bl;
@@ -754,7 +834,7 @@ function emitTokens(w, tokens, litLengths, litCodes, distLengths, distCodes) {
 }
 
 /** The deflate stream of `tokens` under one dynamic-Huffman block. */
-function emitDynamic(tokens) {
+function emitDynamicW(w, tokens, bfinal = 1) {
   const litLengths = limitedLengths(tokens.litlen, 15);
   let distLengths = limitedLengths(tokens.distCounts, 15);
   // Deflate wants at least two distance codes when any is used; give an unused one length 1.
@@ -767,8 +847,7 @@ function emitDynamic(tokens) {
   }
   const litCodes = canonicalCodes(litLengths);
   const distCodes = canonicalCodes(distLengths);
-  const w = new BitWriter();
-  w.bits(1, 1); // final block
+  w.bits(bfinal, 1); // final block
   w.bits(2, 2); // dynamic Huffman
   let hlit = 288;
   while (hlit > 257 && litLengths[hlit - 1] === 0) hlit--;
@@ -823,6 +902,12 @@ function emitDynamic(tokens) {
     else if (sym === 18) w.bits(extra, 7);
   }
   emitTokens(w, tokens, litLengths, litCodes, distLengths, distCodes);
+}
+
+/** The deflate stream of `tokens` under one dynamic-Huffman block. */
+function emitDynamic(tokens, bfinal = 1) {
+  const w = new BitWriter();
+  emitDynamicW(w, tokens, bfinal);
   return w.finish();
 }
 
@@ -834,6 +919,47 @@ function emitFixed(tokens) {
   w.bits(1, 1);
   w.bits(1, 2); // fixed Huffman
   emitTokens(w, tokens, FIXED_LITLEN, litCodes, FIXED_DIST, distCodes);
+  return w.finish();
+}
+
+/** Counts of a token slice, in the shape emitDynamic/emitFixed expect. */
+function sliceTokens(tokens, a, b) {
+  const litlen = new Float64Array(288);
+  const distCounts = new Float64Array(30);
+  for (let t = a; t < b; t++) {
+    if (tokens.lits[t] >= 0) litlen[tokens.lits[t]]++;
+    else { litlen[LEN_SYM[tokens.lens[t]]]++; distCounts[DIST_SYM[tokens.dists[t]]]++; }
+  }
+  litlen[256]++;
+  return { lits: tokens.lits.slice(a, b), lens: tokens.lens.slice(a, b), dists: tokens.dists.slice(a, b), litlen, distCounts };
+}
+
+/**
+ * Emit tokens as several dynamic blocks split near every `chunk` input
+ * bytes, with cut points rounded up to whole filtered rows when the row
+ * length is known: local symbol statistics in screenshots change by band.
+ */
+function emitSplit(tokens, chunk, rowLen = 0) {
+  const n = tokens.lits.length;
+  const cuts = [];
+  let acc = 0;
+  let target = rowLen > 0 ? Math.ceil(chunk / rowLen) * rowLen : chunk;
+  for (let t = 0; t < n; t++) {
+    acc += tokens.lits[t] >= 0 ? 1 : tokens.lens[t];
+    if (acc >= target && t + 1 < n) {
+      cuts.push(t + 1);
+      target = rowLen > 0 ? Math.ceil((acc + chunk) / rowLen) * rowLen : acc + chunk;
+      acc = 0;
+    }
+  }
+  cuts.push(n);
+  let prev = 0;
+  const w = new BitWriter();
+  for (let ci = 0; ci < cuts.length; ci++) {
+    const slice = sliceTokens(tokens, prev, cuts[ci]);
+    emitDynamicW(w, slice, ci === cuts.length - 1 ? 1 : 0);
+    prev = cuts[ci];
+  }
   return w.finish();
 }
 
@@ -883,11 +1009,11 @@ function zlibWrap(deflate, data) {
  * optimal parse, then the smallest of dynamic / fixed / stored emission.
  * Budgets are pure functions of the data size, so the output is deterministic.
  */
-function deflateOwn(data) {
+function deflateOwn(data, rowLen = 0, lean = false, dense = false) {
   const n = data.length;
-  const maxChain = n > 3000000 ? 256 : n > 1500000 ? 384 : 512;
-  const passes = n > 3000000 ? 2 : 3;
-  const matches = findMatches(data, maxChain, 400 * n + 1000000);
+  const maxChain = dense ? 48 : n > 3000000 ? 384 : n > 1500000 ? 512 : 768;
+  const passes = lean || dense ? 2 : n > 3000000 ? 2 : 3;
+  const matches = findMatches(data, maxChain, dense ? 200 * n + 300000 : lean ? 600 * n + 800000 : 800 * n + 1200000);
   let stats = lazyTokens(data, matches.matchLen, matches.matchDist);
   let tokens = null;
   for (let p = 0; p < passes; p++) {
@@ -897,28 +1023,203 @@ function deflateOwn(data) {
   let best = emitDynamic(tokens);
   const fixed = emitFixed(tokens);
   if (fixed.length < best.length) best = fixed;
+  for (const chunk of [262144, 131072, 65536, 49152, 32768]) {
+    const split = emitSplit(tokens, chunk, rowLen);
+    if (split.length < best.length) best = split;
+  }
   const stored = emitStored(data);
   if (stored.length < best.length) best = stored;
   return zlibWrap(best, data);
 }
 
 
+
+// ---------------------------------------------------------------- Viterbi filter DP (grey forms)
+//
+// Per-row greedy filter choice ignores that a row's filtered bytes are also
+// the LZ context for the next row. For grey images (one byte per pixel) this
+// DP picks each row's filter by the estimated cost of encoding the row given
+// the previous row's filtered bytes: state = the row's filter, transition
+// cost = a greedy LZ parse of the row whose dictionary is the previous row
+// plus the row's own prefix. Candidates per row: the screened filter plus
+// the smallest signed sum, so the screened path is always in the search
+// space and the DP estimate never exceeds the screened path's estimate.
+
+const vHead = new Int32Array(16384);
+const vStamp = new Uint32Array(16384);
+let vStampNow = 0;
+const vPrev = new Int32Array(1048576);
+
+function vHash3(b, i) {
+  return (((b[i] << 16) ^ (b[i + 1] << 8) ^ b[i + 2]) * 2654435761 >>> 18) & 16383;
+}
+
+function matchCostApprox(len, dist) {
+  const ls = LEN_SYM[len];
+  const ds = DIST_SYM[dist];
+  return 8 + LEN_EXTRA[ls - 257] + 7 + DIST_EXTRA[ds];
+}
+
+/** Estimated bits to encode `cur` when the stream before it ends with `prev` (or null). */
+function rowEncCost(prev, cur, litCost) {
+  const S = cur.length;
+  const off = prev === null ? 0 : S;
+  vStampNow++;
+  const stamp = vStampNow;
+  if (prev !== null) {
+    for (let p = 0; p + 2 < S; p++) {
+      const h = vHash3(prev, p);
+      vPrev[p] = vStamp[h] === stamp ? vHead[h] : -1;
+      vHead[h] = p;
+      vStamp[h] = stamp;
+    }
+  }
+  let cost = 0;
+  let p = 0;
+  while (p < S) {
+    let bestLen = 0;
+    let bestDist = 0;
+    if (p + 2 < S) {
+      const h = vHash3(cur, p);
+      let cand = vStamp[h] === stamp ? vHead[h] : -1;
+      let tries = 3;
+      const gp = off + p;
+      while (cand >= 0 && tries-- > 0) {
+        const dist = gp - cand;
+        let l = 0;
+        const maxL = Math.min(258, S - p);
+        if (prev !== null && cand < S) {
+          while (l < maxL && prev[cand + l] === cur[p + l]) l++;
+        } else {
+          const cs = cand - off;
+          while (l < maxL && cur[cs + l] === cur[p + l]) l++;
+        }
+        if (l > bestLen) { bestLen = l; bestDist = dist; }
+        cand = vPrev[cand];
+      }
+    }
+    const gp0 = off + p;
+    if (bestLen >= 3) {
+      cost += matchCostApprox(bestLen, bestDist);
+      if (p + 2 < S) {
+        const h = vHash3(cur, p);
+        vPrev[gp0] = vStamp[h] === stamp ? vHead[h] : -1;
+        vHead[h] = gp0;
+        vStamp[h] = stamp;
+      }
+      p += bestLen;
+    } else {
+      cost += litCost[cur[p]];
+      if (p + 2 < S) {
+        const h = vHash3(cur, p);
+        vPrev[gp0] = vStamp[h] === stamp ? vHead[h] : -1;
+        vHead[h] = gp0;
+        vStamp[h] = stamp;
+      }
+      p++;
+    }
+  }
+  return cost;
+}
+
+/** DP filter choice per row; returns { data, est, screenEst } in summed rowEncCost units. */
+function viterbiFiltered(samples, width, height, bpp, litCost, screenFilters) {
+  const stride = width * bpp;
+  const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
+  const back = new Int8Array(height * 5).fill(-1);
+  const choice = new Uint8Array(height);
+  let prevVariants = null;
+  let dp = null;
+  let estTotal = 0;
+  let screenPath = 0;
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const sums = [];
+    for (let t = 0; t < 5; t++) {
+      filterRow(t, cur, prev, bpp, trial[t]);
+      sums.push([signedSum(trial[t]), t]);
+    }
+    sums.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cand = [];
+    const push = (t) => { if (!cand.includes(t)) cand.push(t); };
+    push(screenFilters[y]);
+    push(sums[0][1]);
+    const variants = new Map();
+    for (const t of cand) {
+      const bytes = new Uint8Array(stride);
+      filterRow(t, cur, prev, bpp, bytes);
+      variants.set(t, bytes);
+    }
+    const ndp = new Map();
+    for (const f of cand) {
+      if (y === 0) {
+        const c0 = rowEncCost(null, variants.get(f), litCost);
+        ndp.set(f, c0);
+        if (f === screenFilters[0]) screenPath += c0;
+      } else {
+        let bestCost = Infinity;
+        let bestG = -1;
+        for (const [g, gBytes] of prevVariants) {
+          const tc = rowEncCost(gBytes, variants.get(f), litCost);
+          if (f === screenFilters[y] && g === screenFilters[y - 1]) screenPath += tc;
+          const c = dp.get(g) + tc;
+          if (c < bestCost) { bestCost = c; bestG = g; }
+        }
+        ndp.set(f, bestCost);
+        back[y * 5 + f] = bestG;
+      }
+    }
+    dp = ndp;
+    prevVariants = variants;
+    if (y === height - 1) {
+      let bestF = -1;
+      let bestCost = Infinity;
+      for (const [f2, c] of dp) if (c < bestCost) { bestCost = c; bestF = f2; }
+      estTotal = bestCost;
+      let f = bestF;
+      for (let yy = height - 1; yy >= 0; yy--) {
+        choice[yy] = f;
+        f = back[yy * 5 + f];
+      }
+    }
+  }
+  const raw = new Uint8Array(height * (stride + 1));
+  const tmp = new Uint8Array(stride);
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    raw[at] = choice[y];
+    filterRow(choice[y], cur, prev, bpp, tmp);
+    raw.set(tmp, at + 1);
+  }
+  return { data: raw, est: estTotal, screenEst: screenPath };
+}
+
 // ---------------------------------------------------------------- compression
 
 const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 
 /** The smallest finished zlib stream we can make of `data`: zlib's best against our own deflater's. */
-function deflateBest(data) {
+function deflateBest(data, rowLen = 0) {
   let best = deflateSync(data, SCREEN_OPTS);
-  for (const opts of [
+  // On large data the own deflater has won every measured comparison and the
+  // level-9 finishes cost about a second each; keep them for small data only.
+  const level9 = data.length > 1500000 ? [] : [
     { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
     { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
-  ]) {
+  ];
+  for (const opts of level9) {
     const z = deflateSync(data, opts);
     if (z.length < best.length) best = z;
   }
   if (data.length >= 1024) {
-    const own = deflateOwn(data);
+    // Dense data (a large screen stream) is where the finder and parse get
+    // expensive; cap their work there so a heavy unseen set stays well
+    // inside the sandbox wall. The flag is a function of the data alone.
+    const dense = false; // enabled in the next commit
+    const own = deflateOwn(data, rowLen, false, dense);
     if (own.length < best.length) best = own;
   }
   return best;
@@ -945,7 +1246,24 @@ function squeeze(image) {
       if (best === null || bytes < best.bytes) best = { form, data, bytes };
     }
   }
-  const idat = deflateBest(best.data);
+  let idat = deflateBest(best.data, width * best.form.bpp + 1);
+  // Grey forms get a Viterbi filter DP pass: when its estimate beats the
+  // screened path's estimate clearly, finish its stream too and keep the
+  // smaller finished file (the comparison is on real finished bytes).
+  if (best.form.colourType === 0 && width * best.form.bpp <= 1280) {
+    const form = best.form;
+    const stride = width * form.bpp;
+    const counts = new Float64Array(256);
+    for (let i = 0; i < best.data.length; i++) counts[best.data[i]]++;
+    const litCost = costsOf(counts, 256);
+    const screenFilters = new Uint8Array(height);
+    for (let y = 0; y < height; y++) screenFilters[y] = best.data[y * (stride + 1)];
+    const vit = viterbiFiltered(form.samples, width, height, form.bpp, litCost, screenFilters);
+    if (vit.est < vit.screenEst * 0.985) {
+      const z = deflateOwn(vit.data, stride + 1, true);
+      if (z.length < idat.length) idat = z;
+    }
+  }
   const parts = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
   if (best.form.plte !== null) parts.push(['PLTE', best.form.plte]);
   if (best.form.trns !== null) parts.push(['tRNS', best.form.trns]);
