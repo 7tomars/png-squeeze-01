@@ -449,9 +449,11 @@ function findMatches(data, maxChain, triesBudget) {
           }
         }
       }
-      if (dist <= 2048) {
+      if (dist <= 2048 && tried <= 128) {
         // This candidate cannot beat the longest match, but it may still be
         // the best cheap-distance one: probe it against the band's best.
+        // Candidates arrive nearest-first, so past 128 tries a band candidate
+        // is too rare to pay for its length computation.
         if (l < 0 && data[cand + aBest] === data[i + aBest]) {
           l = 0;
           while (l < maxLen && data[cand + l] === data[i + l]) l++;
