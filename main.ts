@@ -377,17 +377,31 @@ for (let s = 0; s < LEN_BASE.length; s++) {
   for (let l = LEN_BASE[s]; l < hi; l++) LEN_SYM[l] = s + 257;
 }
 LEN_SYM[258] = 285;
+const LEN_IS_BASE = new Uint8Array(259);
+for (const b of LEN_BASE) LEN_IS_BASE[b] = 1;
 function distSym(d) {
   let s = 0;
   while (s + 1 < DIST_BASE.length && DIST_BASE[s + 1] <= d) s++;
   return s;
 }
 
-/** Longest match (length capped at 258, distance at 32768) at every position. */
+const DIST_SYM = new Uint8Array(32769);
+for (let d = 1; d <= 32768; d++) DIST_SYM[d] = distSym(d);
+
+/**
+ * Matches at every position: the longest one, plus the longest ones whose
+ * distance stays within a cheap band (<= 2048, and <= 256). The optimal parse
+ * prices all of them, so a slightly shorter match at a much cheaper distance
+ * can win where the single longest match could not be beaten in round 1.
+ */
 function findMatches(data, maxChain, triesBudget) {
   const n = data.length;
   const matchLen = new Uint16Array(n);
   const matchDist = new Uint32Array(n);
+  const altLen = new Uint16Array(n);
+  const altDist = new Uint32Array(n);
+  const alt2Len = new Uint16Array(n);
+  const alt2Dist = new Uint32Array(n);
   const HASH_BITS = 16;
   const head = new Int32Array(1 << HASH_BITS).fill(-1);
   const prev = new Int32Array(n).fill(-1);
@@ -397,6 +411,10 @@ function findMatches(data, maxChain, triesBudget) {
     const maxLen = Math.min(258, n - i);
     let best = 0;
     let bestDist = 0;
+    let aBest = 0;
+    let aDist = 0;
+    let a2Best = 0;
+    let a2Dist = 0;
     // Walk the hash chain from its head: candidates come nearest-first, so the
     // first one reaching a given length is also the cheapest in distance bits,
     // and a maximal match (common in flat runs) ends the walk at once. A global
@@ -408,36 +426,58 @@ function findMatches(data, maxChain, triesBudget) {
     let tries = budget > 0 ? maxChain : 1;
     let tried = 0;
     while (cand >= 0 && tries > 0) {
-      if (i - cand > 32768) break;
+      const dist = i - cand;
+      if (dist > 32768) break;
       tries--;
       tried++;
       budget--;
       // A walk that stays fruitless is abandoned: counts only, never the clock.
       if (tried === 32 && best < 4) break;
       if (tried === 96 && best < 8) break;
+      let l = -1;
       if (data[cand + best] === data[i + best]) {
-        let l = 0;
+        l = 0;
         while (l < maxLen && data[cand + l] === data[i + l]) l++;
         if (l > best) {
           best = l;
-          bestDist = i - cand;
-          if (best >= maxLen) break;
-          // A good match caps the remaining search: counts only, never the clock.
-          if (best >= 64) tries = Math.min(tries, 16);
-          else if (best >= 16) tries = Math.min(tries, 48);
-          else if (best >= 8) tries = Math.min(tries, 96);
+          bestDist = dist;
+          if (best < maxLen) {
+            // A good match caps the remaining search: counts only, never the clock.
+            if (best >= 64) tries = Math.min(tries, 16);
+            else if (best >= 16) tries = Math.min(tries, 48);
+            else if (best >= 8) tries = Math.min(tries, 96);
+          }
         }
       }
+      if (dist <= 2048) {
+        // This candidate cannot beat the longest match, but it may still be
+        // the best cheap-distance one: probe it against the band's best.
+        if (l < 0 && data[cand + aBest] === data[i + aBest]) {
+          l = 0;
+          while (l < maxLen && data[cand + l] === data[i + l]) l++;
+        }
+        if (l > aBest) { aBest = l; aDist = dist; }
+        if (dist <= 256 && l > a2Best) { a2Best = l; a2Dist = dist; }
+      }
+      if (best >= maxLen) break;
       cand = prev[cand];
     }
     if (best >= 3) {
       matchLen[i] = best;
       matchDist[i] = bestDist;
     }
+    if (aBest >= 3) {
+      altLen[i] = aBest;
+      altDist[i] = aDist;
+    }
+    if (a2Best >= 3) {
+      alt2Len[i] = a2Best;
+      alt2Dist[i] = a2Dist;
+    }
     prev[i] = head[h];
     head[h] = i;
   }
-  return { matchLen, matchDist };
+  return { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist };
 }
 
 /** Token counts {litlen[288], dist[30]} of a lazy parse, for a first statistic. */
@@ -480,18 +520,32 @@ function costsOf(counts, size) {
 
 /**
  * The optimal parse under the given costs: returns its tokens as parallel arrays
- * {lits (literal byte or -1), lens, dists} plus the counts they imply.
+ * {lits (literal byte or -1), lens, dists} plus the counts they imply. Every
+ * position offers up to three matches (the longest, and the longest in each
+ * cheap-distance band), each at every length-symbol breakpoint up to its length.
  */
-function optimalParse(data, matchLen, matchDist, litCost, distCost) {
+function optimalParse(data, matches, litCost, distCost) {
+  const { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist } = matches;
   const n = data.length;
   const cost = new Float64Array(n + 1);
   const choice = new Uint16Array(n);
-  // Per-position distance cost (constant across lengths at one position).
+  const choiceDist = new Uint32Array(n);
+  // Per-position distance cost of each candidate (constant across its lengths).
   const distCostAt = new Float64Array(n);
+  const altCostAt = new Float64Array(n);
+  const alt2CostAt = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     if (matchLen[i] >= 3) {
-      const s = distSym(matchDist[i]);
+      const s = DIST_SYM[matchDist[i]];
       distCostAt[i] = distCost[s] + DIST_EXTRA[s];
+    }
+    if (altLen[i] >= 3) {
+      const s = DIST_SYM[altDist[i]];
+      altCostAt[i] = distCost[s] + DIST_EXTRA[s];
+    }
+    if (alt2Len[i] >= 3) {
+      const s = DIST_SYM[alt2Dist[i]];
+      alt2CostAt[i] = distCost[s] + DIST_EXTRA[s];
     }
   }
   // Length cost per length value under the current statistic.
@@ -504,22 +558,62 @@ function optimalParse(data, matchLen, matchDist, litCost, distCost) {
   for (let i = n - 1; i >= 0; i--) {
     let best = litCost[data[i]] + cost[i + 1];
     let bl = 1;
+    let bd = 0;
     const ml = matchLen[i];
+    const al = altLen[i];
+    const a2 = alt2Len[i];
+    // A candidate is dominated only when another candidate at this position
+    // offers its full length too (a length-symbol breakpoint, or the same
+    // full length) at no higher distance cost: the parse offers breakpoints
+    // plus each candidate's own full length, nothing between.
     if (ml >= 3) {
       const dc = distCostAt[i];
+      const md = matchDist[i];
       for (let b = 0; b < LEN_BASE.length; b++) {
         const l = LEN_BASE[b];
         if (l > ml) break;
         const c = lenCost[l] + dc + cost[i + l];
-        if (c < best) { best = c; bl = l; }
+        if (c < best) { best = c; bl = l; bd = md; }
       }
-      if (!LEN_BASE.includes(ml)) {
+      if (!LEN_IS_BASE[ml]) {
         const c = lenCost[ml] + dc + cost[i + ml];
-        if (c < best) { best = c; bl = ml; }
+        if (c < best) { best = c; bl = ml; bd = md; }
+      }
+    }
+    if (al >= 3 && altDist[i] !== matchDist[i]
+      && !(al <= ml && altCostAt[i] >= distCostAt[i] && (al === ml || LEN_IS_BASE[al]))) {
+      const dc = altCostAt[i];
+      const ad = altDist[i];
+      for (let b = 0; b < LEN_BASE.length; b++) {
+        const l = LEN_BASE[b];
+        if (l > al) break;
+        const c = lenCost[l] + dc + cost[i + l];
+        if (c < best) { best = c; bl = l; bd = ad; }
+      }
+      if (!LEN_IS_BASE[al]) {
+        const c = lenCost[al] + dc + cost[i + al];
+        if (c < best) { best = c; bl = al; bd = ad; }
+      }
+    }
+    if (a2 >= 3 && alt2Dist[i] !== matchDist[i] && alt2Dist[i] !== altDist[i]
+      && !(a2 <= ml && alt2CostAt[i] >= distCostAt[i] && (a2 === ml || LEN_IS_BASE[a2]))
+      && !(a2 <= al && alt2CostAt[i] >= altCostAt[i] && (a2 === al || LEN_IS_BASE[a2]))) {
+      const dc = alt2CostAt[i];
+      const ad = alt2Dist[i];
+      for (let b = 0; b < LEN_BASE.length; b++) {
+        const l = LEN_BASE[b];
+        if (l > a2) break;
+        const c = lenCost[l] + dc + cost[i + l];
+        if (c < best) { best = c; bl = l; bd = ad; }
+      }
+      if (!LEN_IS_BASE[a2]) {
+        const c = lenCost[a2] + dc + cost[i + a2];
+        if (c < best) { best = c; bl = a2; bd = ad; }
       }
     }
     cost[i] = best;
     choice[i] = bl;
+    choiceDist[i] = bd;
   }
   // Walk the choices forward into tokens and counts.
   const lits = [];
@@ -537,12 +631,12 @@ function optimalParse(data, matchLen, matchDist, litCost, distCost) {
       litlen[data[i]]++;
       i++;
     } else {
-      const d = matchDist[i];
+      const d = choiceDist[i];
       lits.push(-1);
       lens.push(l);
       dists.push(d);
       litlen[LEN_SYM[l]]++;
-      distCounts[distSym(d)]++;
+      distCounts[DIST_SYM[d]]++;
       i += l;
     }
   }
@@ -791,11 +885,11 @@ function deflateOwn(data) {
   const n = data.length;
   const maxChain = n > 3000000 ? 256 : n > 1500000 ? 384 : 512;
   const passes = n > 3000000 ? 2 : 3;
-  const { matchLen, matchDist } = findMatches(data, maxChain, 400 * n + 1000000);
-  let stats = lazyTokens(data, matchLen, matchDist);
+  const matches = findMatches(data, maxChain, 400 * n + 1000000);
+  let stats = lazyTokens(data, matches.matchLen, matches.matchDist);
   let tokens = null;
   for (let p = 0; p < passes; p++) {
-    tokens = optimalParse(data, matchLen, matchDist, costsOf(stats.litlen, 288), costsOf(stats.distCounts, 30));
+    tokens = optimalParse(data, matches, costsOf(stats.litlen, 288), costsOf(stats.distCounts, 30));
     stats = tokens;
   }
   let best = emitDynamic(tokens);
