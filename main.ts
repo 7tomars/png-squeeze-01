@@ -1121,16 +1121,17 @@ function deflateOwn(data, rowLen = 0, lean = false, dense = false, passesHint = 
 
 
 
-// ---------------------------------------------------------------- Viterbi filter DP (grey forms)
+// ---------------------------------------------------------- Viterbi filter DP
 //
 // Per-row greedy filter choice ignores that a row's filtered bytes are also
-// the LZ context for the next row. For grey images (one byte per pixel) this
-// DP picks each row's filter by the estimated cost of encoding the row given
-// the previous row's filtered bytes: state = the row's filter, transition
-// cost = a greedy LZ parse of the row whose dictionary is the previous row
-// plus the row's own prefix. Candidates per row: the screened filter plus
-// the smallest signed sum, so the screened path is always in the search
-// space and the DP estimate never exceeds the screened path's estimate.
+// the LZ context for the next row. The DP further below picks each row's
+// filter by the estimated cost of encoding the row given the previous row's
+// filtered bytes: state = the row's filter, transition cost = a greedy LZ
+// parse of the row whose dictionary is the previous row plus the row's own
+// prefix, priced with the real cost tables of the main parse (round 4: the
+// flat-cost estimator of round 3 misranked candidates). Candidates per row:
+// the screened filter, the smallest signed sum, and the pairs strategy's
+// choice, so the screened path is always inside the search space.
 
 const vHead = new Int32Array(16384);
 const vStamp = new Uint32Array(16384);
@@ -1141,76 +1142,66 @@ function vHash3(b, i) {
   return (((b[i] << 16) ^ (b[i + 1] << 8) ^ b[i + 2]) * 2654435761 >>> 18) & 16383;
 }
 
-function matchCostApprox(len, dist) {
-  const ls = LEN_SYM[len];
-  const ds = DIST_SYM[dist];
-  return 8 + LEN_EXTRA[ls - 257] + 7 + DIST_EXTRA[ds];
-}
-
-/** Estimated bits to encode `cur` when the stream before it ends with `prev` (or null). */
-function rowEncCost(prev, cur, litCost) {
+/** Greedy-parse cost of `cur` given preceding stream bytes `prev` (or null), real tables. */
+function rowEncCost2(prev, cur, litCost, lenCost, distFull) {
   const S = cur.length;
   const off = prev === null ? 0 : S;
   vStampNow++;
   const stamp = vStampNow;
-  if (prev !== null) {
-    for (let p = 0; p + 2 < S; p++) {
-      const h = vHash3(prev, p);
-      vPrev[p] = vStamp[h] === stamp ? vHead[h] : -1;
-      vHead[h] = p;
-      vStamp[h] = stamp;
-    }
-  }
+  const insert = (bytes, p, base) => {
+    const h = vHash3(bytes, p);
+    const gp = base + p;
+    vPrev[gp] = vStamp[h] === stamp ? vHead[h] : -1;
+    vHead[h] = gp;
+    vStamp[h] = stamp;
+  };
+  if (prev !== null) for (let p = 0; p + 2 < S; p++) insert(prev, p, 0);
   let cost = 0;
   let p = 0;
   while (p < S) {
     let bestLen = 0;
-    let bestDist = 0;
+    let bestCost = Infinity;
     if (p + 2 < S) {
       const h = vHash3(cur, p);
       let cand = vStamp[h] === stamp ? vHead[h] : -1;
-      let tries = 3;
+      let tries = 4;
       const gp = off + p;
       while (cand >= 0 && tries-- > 0) {
         const dist = gp - cand;
-        let l = 0;
-        const maxL = Math.min(258, S - p);
-        if (prev !== null && cand < S) {
-          while (l < maxL && prev[cand + l] === cur[p + l]) l++;
-        } else {
-          const cs = cand - off;
-          while (l < maxL && cur[cs + l] === cur[p + l]) l++;
+        if (dist <= 32768) {
+          let l = 0;
+          const maxL = Math.min(258, S - p);
+          if (cand < off) { const cs = cand; while (l < maxL && prev[cs + l] === cur[p + l]) l++; }
+          else { const cs = cand - off; while (l < maxL && cur[cs + l] === cur[p + l]) l++; }
+          if (l >= 3) {
+            const c = lenCost[l] + distFull[dist];
+            if (c < bestCost) { bestCost = c; bestLen = l; }
+          }
         }
-        if (l > bestLen) { bestLen = l; bestDist = dist; }
         cand = vPrev[cand];
       }
     }
-    const gp0 = off + p;
     if (bestLen >= 3) {
-      cost += matchCostApprox(bestLen, bestDist);
-      if (p + 2 < S) {
-        const h = vHash3(cur, p);
-        vPrev[gp0] = vStamp[h] === stamp ? vHead[h] : -1;
-        vHead[h] = gp0;
-        vStamp[h] = stamp;
+      let litSum = 0;
+      let q = 0;
+      while (q < bestLen && litSum <= bestCost) { litSum += litCost[cur[p + q]]; q++; }
+      if (litSum > bestCost) {
+        cost += bestCost;
+        for (let q2 = p; q2 < p + bestLen && q2 + 2 < S; q2++) insert(cur, q2, off);
+        p += bestLen;
+        continue;
       }
-      p += bestLen;
-    } else {
-      cost += litCost[cur[p]];
-      if (p + 2 < S) {
-        const h = vHash3(cur, p);
-        vPrev[gp0] = vStamp[h] === stamp ? vHead[h] : -1;
-        vHead[h] = gp0;
-        vStamp[h] = stamp;
-      }
-      p++;
     }
+    cost += litCost[cur[p]];
+    if (p + 2 < S) insert(cur, p, off);
+    p++;
   }
   return cost;
 }
 
-/** DP filter choice per row; returns { data, est, screenEst } in summed rowEncCost units. */
-function viterbiFiltered(samples, width, height, bpp, litCost, screenFilters) {
+/** DP filter choice per row priced with the real cost tables of the main parse. */
+function viterbiFiltered2(samples, width, height, bpp, tables, screenFilters, pairsFilters) {
+  const { litCost, lenCost, distFull } = tables;
   const stride = width * bpp;
   const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
   const back = new Int8Array(height * 5).fill(-1);
@@ -1222,16 +1213,18 @@ function viterbiFiltered(samples, width, height, bpp, litCost, screenFilters) {
   for (let y = 0; y < height; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
-    const sums = [];
+    let sumBest = 0;
+    let sumBestVal = Infinity;
     for (let t = 0; t < 5; t++) {
       filterRow(t, cur, prev, bpp, trial[t]);
-      sums.push([signedSum(trial[t]), t]);
+      const s = signedSum(trial[t]);
+      if (s < sumBestVal) { sumBestVal = s; sumBest = t; }
     }
-    sums.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     const cand = [];
     const push = (t) => { if (!cand.includes(t)) cand.push(t); };
     push(screenFilters[y]);
-    push(sums[0][1]);
+    push(sumBest);
+    if (pairsFilters !== null) push(pairsFilters[y]);
     const variants = new Map();
     for (const t of cand) {
       const bytes = new Uint8Array(stride);
@@ -1240,15 +1233,16 @@ function viterbiFiltered(samples, width, height, bpp, litCost, screenFilters) {
     }
     const ndp = new Map();
     for (const f of cand) {
+      const fb = variants.get(f);
       if (y === 0) {
-        const c0 = rowEncCost(null, variants.get(f), litCost);
+        const c0 = litCost[f] + rowEncCost2(null, fb, litCost, lenCost, distFull);
         ndp.set(f, c0);
         if (f === screenFilters[0]) screenPath += c0;
       } else {
         let bestCost = Infinity;
         let bestG = -1;
         for (const [g, gBytes] of prevVariants) {
-          const tc = rowEncCost(gBytes, variants.get(f), litCost);
+          const tc = litCost[f] + rowEncCost2(gBytes, fb, litCost, lenCost, distFull);
           if (f === screenFilters[y] && g === screenFilters[y - 1]) screenPath += tc;
           const c = dp.get(g) + tc;
           if (c < bestCost) { bestCost = c; bestG = g; }
@@ -1340,19 +1334,35 @@ function squeeze(image) {
   }
   const main = deflateBest(best.data, width * best.form.bpp + 1);
   let idat = main.stream;
-  // Grey forms get a Viterbi filter DP pass: when its estimate beats the
-  // screened path's estimate clearly, finish its stream too and keep the
-  // smaller finished file (the comparison is on real finished bytes).
-  if (best.form.colourType === 0 && width * best.form.bpp <= 1280) {
+  // Grey forms get a Viterbi filter DP pass priced with the REAL cost
+  // tables of the main parse (round 4: the flat-cost estimator of round 3
+  // misranked candidates; with real tables the grey winner is worth
+  // measurably more, and the finish is still compared on real bytes).
+  // Measured on the other forms, a row-local estimator — however priced —
+  // is exploited by the DP at the expense of long-range matches, and its
+  // finishes lose; grey's single byte per pixel is the exception.
+  if (best.form.colourType === 0 && width * best.form.bpp <= 1280 && main.stats !== null) {
     const form = best.form;
     const stride = width * form.bpp;
-    const counts = new Float64Array(256);
-    for (let i = 0; i < best.data.length; i++) counts[best.data[i]]++;
-    const litCost = costsOf(counts, 256);
+    const litCost = costsOf(main.stats.litlen, 288);
+    const distCost = costsOf(main.stats.distCounts, 30);
+    const lenCost = new Float64Array(259);
+    for (let l = 3; l <= 258; l++) {
+      const s = LEN_SYM[l];
+      lenCost[l] = litCost[s] + LEN_EXTRA[s - 257];
+    }
+    const distFull = new Float64Array(32769);
+    for (let d = 1; d <= 32768; d++) {
+      const s = DIST_SYM[d];
+      distFull[d] = distCost[s] + DIST_EXTRA[s];
+    }
     const screenFilters = new Uint8Array(height);
     for (let y = 0; y < height; y++) screenFilters[y] = best.data[y * (stride + 1)];
-    const vit = viterbiFiltered(form.samples, width, height, form.bpp, litCost, screenFilters);
-    if (vit.est < vit.screenEst * 0.985) {
+    const pd = filtered(form.samples, width, height, form.bpp, 'pairs');
+    const pairsFilters = new Uint8Array(height);
+    for (let y = 0; y < height; y++) pairsFilters[y] = pd[y * (stride + 1)];
+    const vit = viterbiFiltered2(form.samples, width, height, form.bpp, { litCost, lenCost, distFull }, screenFilters, pairsFilters);
+    if (vit.est < vit.screenEst * 0.97) {
       const z = deflateOwn(vit.data, stride + 1, true);
       if (z.length < idat.length) idat = z;
     }
