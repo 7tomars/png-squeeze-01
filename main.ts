@@ -167,6 +167,18 @@ function analyse(rgba) {
   let grey = true;
   const counts = new Map();
   let many = false;
+  // A sample of the first pixels settles the <= 256-colour question whenever
+  // it already holds more than 256 distinct colours: the full count is then
+  // certainly over the limit too, and its Map work can be skipped. When the
+  // sample stays within the limit the full count runs exactly as before.
+  {
+    const sample = new Set();
+    const m = Math.min(n, 8192);
+    for (let i = 0; i < m; i++) {
+      sample.add(u32[i]);
+      if (sample.size > 256) { many = true; break; }
+    }
+  }
   for (let i = 0, d = 0; i < n; i++, d += 4) {
     if (rgba[d + 3] !== 255) opaque = false;
     if (rgba[d] !== rgba[d + 1] || rgba[d] !== rgba[d + 2]) grey = false;
@@ -599,7 +611,7 @@ function costsOf(counts, size) {
  * position offers up to three matches (the longest, and the longest in each
  * cheap-distance band), each at every length-symbol breakpoint up to its length.
  */
-function optimalParse(data, matches, litCost, distCost) {
+function optimalParse(data, matches, litCost, distCost, full = true) {
   const { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist, xLen, xDist, x2Len, x2Dist, x3Len, x3Dist, x4Len, x4Dist } = matches;
   const n = data.length;
   const cost = new Float64Array(n + 1);
@@ -618,6 +630,7 @@ function optimalParse(data, matches, litCost, distCost) {
       const s = DIST_SYM[matchDist[i]];
       distCostAt[i] = distCost[s] + DIST_EXTRA[s];
     }
+    if (!full) continue;
     if (altLen[i] >= 3) {
       const s = DIST_SYM[altDist[i]];
       altCostAt[i] = distCost[s] + DIST_EXTRA[s];
@@ -675,7 +688,7 @@ function optimalParse(data, matches, litCost, distCost) {
         if (c < best) { best = c; bl = ml; bd = md; }
       }
     }
-    if (al >= 3 && altDist[i] !== matchDist[i]
+    if (full && al >= 3 && altDist[i] !== matchDist[i]
       && !(al <= ml && altCostAt[i] >= distCostAt[i] && (al === ml || LEN_IS_BASE[al]))) {
       const dc = altCostAt[i];
       const ad = altDist[i];
@@ -690,7 +703,7 @@ function optimalParse(data, matches, litCost, distCost) {
         if (c < best) { best = c; bl = al; bd = ad; }
       }
     }
-    if (a2 >= 3 && alt2Dist[i] !== matchDist[i] && alt2Dist[i] !== altDist[i]
+    if (full && a2 >= 3 && alt2Dist[i] !== matchDist[i] && alt2Dist[i] !== altDist[i]
       && !(a2 <= ml && alt2CostAt[i] >= distCostAt[i] && (a2 === ml || LEN_IS_BASE[a2]))
       && !(a2 <= al && alt2CostAt[i] >= altCostAt[i] && (a2 === al || LEN_IS_BASE[a2]))) {
       const dc = alt2CostAt[i];
@@ -722,25 +735,25 @@ function optimalParse(data, matches, litCost, distCost) {
       if (c < best) { best = c; bl = xl; bd = xd; }
     };
     const xl = xLen[i];
-    if (xl >= 3 && xDist[i] !== matchDist[i] && xDist[i] !== altDist[i] && xDist[i] !== alt2Dist[i]
+    if (full && xl >= 3 && xDist[i] !== matchDist[i] && xDist[i] !== altDist[i] && xDist[i] !== alt2Dist[i]
       && !(xl <= ml && xCostAt[i] >= distCostAt[i] && (xl === ml || LEN_IS_BASE[xl]))
       && !(xl <= al && xCostAt[i] >= altCostAt[i] && (xl === al || LEN_IS_BASE[xl]))
       && !(xl <= a2 && xCostAt[i] >= alt2CostAt[i] && (xl === a2 || LEN_IS_BASE[xl]))) {
       offerExtra(xl, xDist[i], xCostAt[i]);
     }
     const x2l = x2Len[i];
-    if (x2l >= 3 && x2Dist[i] !== matchDist[i] && x2Dist[i] !== altDist[i] && x2Dist[i] !== alt2Dist[i] && x2Dist[i] !== xDist[i]
+    if (full && x2l >= 3 && x2Dist[i] !== matchDist[i] && x2Dist[i] !== altDist[i] && x2Dist[i] !== alt2Dist[i] && x2Dist[i] !== xDist[i]
       && !(x2l <= ml && x2CostAt[i] >= distCostAt[i] && (x2l === ml || LEN_IS_BASE[x2l]))
       && !(x2l <= al && x2CostAt[i] >= altCostAt[i] && (x2l === al || LEN_IS_BASE[x2l]))
       && !(x2l <= a2 && x2CostAt[i] >= alt2CostAt[i] && (x2l === a2 || LEN_IS_BASE[x2l]))) {
       offerExtra(x2l, x2Dist[i], x2CostAt[i]);
     }
     const x3l = x3Len[i];
-    if (x3l >= 3 && x3Dist[i] !== matchDist[i] && x3Dist[i] !== altDist[i] && x3Dist[i] !== alt2Dist[i] && x3Dist[i] !== xDist[i] && x3Dist[i] !== x2Dist[i]) {
+    if (full && x3l >= 3 && x3Dist[i] !== matchDist[i] && x3Dist[i] !== altDist[i] && x3Dist[i] !== alt2Dist[i] && x3Dist[i] !== xDist[i] && x3Dist[i] !== x2Dist[i]) {
       offerExtra(x3l, x3Dist[i], x3CostAt[i]);
     }
     const x4l = x4Len[i];
-    if (x4l >= 3 && x4Dist[i] !== matchDist[i] && x4Dist[i] !== altDist[i] && x4Dist[i] !== alt2Dist[i] && x4Dist[i] !== xDist[i] && x4Dist[i] !== x2Dist[i] && x4Dist[i] !== x3Dist[i]) {
+    if (full && x4l >= 3 && x4Dist[i] !== matchDist[i] && x4Dist[i] !== altDist[i] && x4Dist[i] !== alt2Dist[i] && x4Dist[i] !== xDist[i] && x4Dist[i] !== x2Dist[i] && x4Dist[i] !== x3Dist[i]) {
       offerExtra(x4l, x4Dist[i], x4CostAt[i]);
     }
     cost[i] = best;
@@ -773,7 +786,7 @@ function optimalParse(data, matches, litCost, distCost) {
     }
   }
   litlen[256]++;
-  return { lits, lens, dists, litlen, distCounts };
+  return { lits, lens, dists, litlen, distCounts, totalCost: cost[0] };
 }
 
 /** Package-merge Huffman code lengths, limited to maxLen, for symbols with freq > 0. */
@@ -1059,27 +1072,51 @@ function zlibWrap(deflate, data) {
  * optimal parse, then the smallest of dynamic / fixed / stored emission.
  * Budgets are pure functions of the data size, so the output is deterministic.
  */
-function deflateOwn(data, rowLen = 0, lean = false, dense = false) {
+function deflateOwnR(data, rowLen = 0, lean = false, dense = false, passesHint = 0) {
   const n = data.length;
   const maxChain = dense ? 48 : n > 3000000 ? 256 : n > 1500000 ? 384 : 512;
-  const passes = lean || dense ? 2 : n > 3000000 ? 2 : 3;
+  const passes = passesHint > 0 ? passesHint : lean || dense ? 2 : n > 3000000 ? 2 : 3;
   const matches = findMatches(data, maxChain, dense ? 200 * n + 300000 : lean ? 600 * n + 800000 : 400 * n + 600000);
   let stats = lazyTokens(data, matches.matchLen, matches.matchDist);
   let tokens = null;
+  let prevCost = Infinity;
   for (let p = 0; p < passes; p++) {
-    tokens = optimalParse(data, matches, costsOf(stats.litlen, 288), costsOf(stats.distCounts, 30));
+    // Early passes only steer the symbol statistics: they price the main
+    // match candidate alone, which is much cheaper per pass. The last two
+    // passes run the full candidate set, so the emitted parse is priced
+    // exactly as before; the statistics they start from have converged
+    // nearly as far.
+    const full = p >= passes - 2;
+    tokens = optimalParse(data, matches, costsOf(stats.litlen, 288), costsOf(stats.distCounts, 30), full);
     stats = tokens;
+    // Stop at the fixed point: once a full iteration improves the
+    // estimated cost by less than 0.05%, further passes repeat it.
+    if (full) {
+      if (prevCost - tokens.totalCost < prevCost * 0.0005) break;
+      prevCost = tokens.totalCost;
+    }
   }
   let best = emitDynamic(tokens);
-  const fixed = emitFixed(tokens);
-  if (fixed.length < best.length) best = fixed;
-  for (const chunk of [262144, 131072, 65536, 49152, 32768]) {
+  // A fixed-Huffman block can only beat the dynamic one on barely
+  // compressible data (its header saving is bounded); skip the trial when
+  // the dynamic stream is already far below the raw size.
+  if (best.length > (n >> 2)) {
+    const fixed = emitFixed(tokens);
+    if (fixed.length < best.length) best = fixed;
+  }
+  for (const chunk of (n > 3000000 ? [262144, 131072, 49152] : [262144, 131072, 65536, 49152, 32768])) {
     const split = emitSplit(tokens, chunk, rowLen);
     if (split.length < best.length) best = split;
   }
-  const stored = emitStored(data);
-  if (stored.length < best.length) best = stored;
-  return zlibWrap(best, data);
+  if (best.length > n * 0.95) {
+    const stored = emitStored(data);
+    if (stored.length < best.length) best = stored;
+  }
+  return { stream: zlibWrap(best, data), litlen: tokens.litlen, distCounts: tokens.distCounts };
+}
+
+function deflateOwn(data, rowLen = 0, lean = false, dense = false, passesHint = 0) {
+  return deflateOwnR(data, rowLen, lean, dense, passesHint).stream;
 }
 
 
@@ -1254,6 +1291,8 @@ const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRAT
 /** The smallest finished zlib stream we can make of `data`: zlib's best against our own deflater's. */
 function deflateBest(data, rowLen = 0) {
   let best = deflateSync(data, SCREEN_OPTS);
+  const screenLen = best.length;
+  let stats = null;
   // On large data the own deflater has won every measured comparison and the
   // level-9 finishes cost about a second each; keep them for small data only.
   const level9 = data.length > 1500000 ? [] : [
@@ -1269,10 +1308,13 @@ function deflateBest(data, rowLen = 0) {
     // expensive; cap their work there so a heavy unseen set stays well
     // inside the sandbox wall. The flag is a function of the data alone.
     const dense = best.length > 200000;
-    const own = deflateOwn(data, rowLen, false, dense);
-    if (own.length < best.length) best = own;
+    // Parse-iteration hint from the screen size: streams that stay large
+    // after zlib 6 are the ones whose parse had not converged in 3 passes.
+    const hint = data.length > 3000000 ? 3 : screenLen > 120000 ? 7 : 0;
+    const own = deflateOwnR(data, rowLen, false, dense, hint);
+    if (own.stream.length < best.length) { best = own.stream; stats = own; }
   }
-  return best;
+  return { stream: best, stats };
 }
 
 const chunkBytes = (form) => (form.plte === null ? 0 : 12 + form.plte.length) + (form.trns === null ? 0 : 12 + form.trns.length);
@@ -1296,7 +1338,8 @@ function squeeze(image) {
       if (best === null || bytes < best.bytes) best = { form, data, bytes };
     }
   }
-  let idat = deflateBest(best.data, width * best.form.bpp + 1);
+  const main = deflateBest(best.data, width * best.form.bpp + 1);
+  let idat = main.stream;
   // Grey forms get a Viterbi filter DP pass: when its estimate beats the
   // screened path's estimate clearly, finish its stream too and keep the
   // smaller finished file (the comparison is on real finished bytes).
