@@ -406,6 +406,10 @@ function findMatches(data, maxChain, triesBudget) {
   const xDist = new Uint32Array(n);
   const x2Len = new Uint16Array(n);
   const x2Dist = new Uint32Array(n);
+  const x3Len = new Uint16Array(n);
+  const x3Dist = new Uint32Array(n);
+  const x4Len = new Uint16Array(n);
+  const x4Dist = new Uint32Array(n);
   const poolLen = new Int32Array(24);
   const poolDist = new Int32Array(24);
   let poolN = 0;
@@ -515,12 +519,40 @@ function findMatches(data, maxChain, triesBudget) {
       if (x2Best >= 3) {
         x2Len[i] = x2Best;
         x2Dist[i] = x2bDist;
+        let x3Best = 0;
+        let x3bDist = 0;
+        for (let k = 0; k < poolN; k++) {
+          const pl = poolLen[k];
+          const pd = poolDist[k];
+          if (pl >= 3 && pd !== bestDist && pd !== aDist && pd !== a2Dist && pd !== xbDist && pd !== x2bDist && pl > x3Best) {
+            x3Best = pl;
+            x3bDist = pd;
+          }
+        }
+        if (x3Best >= 3) {
+          x3Len[i] = x3Best;
+          x3Dist[i] = x3bDist;
+          let x4Best = 0;
+          let x4bDist = 0;
+          for (let k = 0; k < poolN; k++) {
+            const pl = poolLen[k];
+            const pd = poolDist[k];
+            if (pl >= 3 && pd !== bestDist && pd !== aDist && pd !== a2Dist && pd !== xbDist && pd !== x2bDist && pd !== x3bDist && pl > x4Best) {
+              x4Best = pl;
+              x4bDist = pd;
+            }
+          }
+          if (x4Best >= 3) {
+            x4Len[i] = x4Best;
+            x4Dist[i] = x4bDist;
+          }
+        }
       }
     }
     prev[i] = head[h];
     head[h] = i;
   }
-  return { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist, xLen, xDist, x2Len, x2Dist };
+  return { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist, xLen, xDist, x2Len, x2Dist, x3Len, x3Dist, x4Len, x4Dist };
 }
 
 /** Token counts {litlen[288], dist[30]} of a lazy parse, for a first statistic. */
@@ -568,7 +600,7 @@ function costsOf(counts, size) {
  * cheap-distance band), each at every length-symbol breakpoint up to its length.
  */
 function optimalParse(data, matches, litCost, distCost) {
-  const { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist, xLen, xDist, x2Len, x2Dist } = matches;
+  const { matchLen, matchDist, altLen, altDist, alt2Len, alt2Dist, xLen, xDist, x2Len, x2Dist, x3Len, x3Dist, x4Len, x4Dist } = matches;
   const n = data.length;
   const cost = new Float64Array(n + 1);
   const choice = new Uint16Array(n);
@@ -579,6 +611,8 @@ function optimalParse(data, matches, litCost, distCost) {
   const alt2CostAt = new Float64Array(n);
   const xCostAt = new Float64Array(n);
   const x2CostAt = new Float64Array(n);
+  const x3CostAt = new Float64Array(n);
+  const x4CostAt = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     if (matchLen[i] >= 3) {
       const s = DIST_SYM[matchDist[i]];
@@ -599,6 +633,14 @@ function optimalParse(data, matches, litCost, distCost) {
     if (x2Len[i] >= 3) {
       const s = DIST_SYM[x2Dist[i]];
       x2CostAt[i] = distCost[s] + DIST_EXTRA[s];
+    }
+    if (x3Len[i] >= 3) {
+      const s = DIST_SYM[x3Dist[i]];
+      x3CostAt[i] = distCost[s] + DIST_EXTRA[s];
+    }
+    if (x4Len[i] >= 3) {
+      const s = DIST_SYM[x4Dist[i]];
+      x4CostAt[i] = distCost[s] + DIST_EXTRA[s];
     }
   }
   // Length cost per length value under the current statistic.
@@ -692,6 +734,14 @@ function optimalParse(data, matches, litCost, distCost) {
       && !(x2l <= al && x2CostAt[i] >= altCostAt[i] && (x2l === al || LEN_IS_BASE[x2l]))
       && !(x2l <= a2 && x2CostAt[i] >= alt2CostAt[i] && (x2l === a2 || LEN_IS_BASE[x2l]))) {
       offerExtra(x2l, x2Dist[i], x2CostAt[i]);
+    }
+    const x3l = x3Len[i];
+    if (x3l >= 3 && x3Dist[i] !== matchDist[i] && x3Dist[i] !== altDist[i] && x3Dist[i] !== alt2Dist[i] && x3Dist[i] !== xDist[i] && x3Dist[i] !== x2Dist[i]) {
+      offerExtra(x3l, x3Dist[i], x3CostAt[i]);
+    }
+    const x4l = x4Len[i];
+    if (x4l >= 3 && x4Dist[i] !== matchDist[i] && x4Dist[i] !== altDist[i] && x4Dist[i] !== alt2Dist[i] && x4Dist[i] !== xDist[i] && x4Dist[i] !== x2Dist[i] && x4Dist[i] !== x3Dist[i]) {
+      offerExtra(x4l, x4Dist[i], x4CostAt[i]);
     }
     cost[i] = best;
     choice[i] = bl;
@@ -1011,9 +1061,9 @@ function zlibWrap(deflate, data) {
  */
 function deflateOwn(data, rowLen = 0, lean = false, dense = false) {
   const n = data.length;
-  const maxChain = dense ? 48 : n > 3000000 ? 384 : n > 1500000 ? 512 : 768;
+  const maxChain = dense ? 48 : n > 3000000 ? 256 : n > 1500000 ? 384 : 512;
   const passes = lean || dense ? 2 : n > 3000000 ? 2 : 3;
-  const matches = findMatches(data, maxChain, dense ? 200 * n + 300000 : lean ? 600 * n + 800000 : 800 * n + 1200000);
+  const matches = findMatches(data, maxChain, dense ? 200 * n + 300000 : lean ? 600 * n + 800000 : 400 * n + 600000);
   let stats = lazyTokens(data, matches.matchLen, matches.matchDist);
   let tokens = null;
   for (let p = 0; p < passes; p++) {
