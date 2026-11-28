@@ -1090,9 +1090,9 @@ function deflateOwnR(data, rowLen = 0, lean = false, dense = false, passesHint =
     tokens = optimalParse(data, matches, costsOf(stats.litlen, 288), costsOf(stats.distCounts, 30), full);
     stats = tokens;
     // Stop at the fixed point: once a full iteration improves the
-    // estimated cost by less than 0.05%, further passes repeat it.
+    // estimated cost by less than 0.15%, further passes repeat it.
     if (full) {
-      if (prevCost - tokens.totalCost < prevCost * 0.0005) break;
+      if (prevCost - tokens.totalCost < prevCost * 0.0015) break;
       prevCost = tokens.totalCost;
     }
   }
@@ -1291,7 +1291,6 @@ function deflateBest(data, rowLen = 0) {
   // level-9 finishes cost about a second each; keep them for small data only.
   const level9 = data.length > 1500000 ? [] : [
     { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
-    { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
   ];
   for (const opts of level9) {
     const z = deflateSync(data, opts);
